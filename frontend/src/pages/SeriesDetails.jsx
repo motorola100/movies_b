@@ -12,6 +12,7 @@ import {
   Loader2,
 } from "lucide-react";
 import SeriesPlayer from "../components/SeriesPlayer";
+import MoreLikeThis from "../components/MoreLikeThis";
 
 const IMG = "https://image.tmdb.org/t/p";
 
@@ -345,6 +346,11 @@ export default function SeriesDetails() {
               </p>
             </div>
           )}
+        </div>
+
+        {/* 🟢 MORE LIKE THIS */}
+        <div className="px-6 md:px-12 pb-12 max-w-7xl mx-auto">
+          <MoreLikeThis type="tv" id={id} initial={details} />
         </div>
       </div>
 

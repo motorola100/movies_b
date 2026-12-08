@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
-  X, Play, Download, Loader2, ChevronDown,
+  X, Play, Download, Loader2, ChevronDown, SkipForward,
 } from "lucide-react";
 import api from "../api/client";
 import PlayerModal from "./PlayerModal";
@@ -21,7 +21,24 @@ const blurLayer = (px, from, to) => {
   };
 };
 
+// Sirf ek layout (mobile ya desktop) render karne ke liye
+function useIsDesktop() {
+  const query = "(min-width: 768px)";
+  const [isDesktop, setIsDesktop] = useState(
+    typeof window !== "undefined" ? window.matchMedia(query).matches : true
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const handler = (e) => setIsDesktop(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
+  return isDesktop;
+}
+
 export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeason, initialEpisode, onClose }) {
+  const isDesktop = useIsDesktop();
+
   const [selectedSeason, setSelectedSeason] = useState(initialSeason || 1);
   const [episodes, setEpisodes] = useState([]);
   const [activeEpisode, setActiveEpisode] = useState(initialEpisode || null);
@@ -36,6 +53,7 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
   const [streamToPlay, setStreamToPlay] = useState(null);
 
   const [mobileTab, setMobileTab] = useState("episodes");
+  const autoPlayRef = useRef(false);
 
   useEffect(() => {
     if (!selectedSeason) return;
@@ -63,7 +81,15 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
         const res = await api.get(`/tv/${tmdbId}/streams?season=${selectedSeason}&episode=${activeEpisode.number}`);
         const fetchedStreams = res.data.streams || [];
         setStreams(fetchedStreams);
-        if (fetchedStreams.length > 0) setActiveStream(fetchedStreams[0]);
+        if (fetchedStreams.length > 0) {
+          setActiveStream(fetchedStreams[0]);
+          // Next dabane se pehle player chal raha tha to naya episode auto-play ho
+          if (autoPlayRef.current) {
+            setStreamToPlay(fetchedStreams[0]);
+            setIsVideoOpen(true);
+          }
+        }
+        autoPlayRef.current = false;
       } catch (err) {
         console.error("Failed to load streams", err);
       } finally {
@@ -76,6 +102,26 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
   const handlePlay = (stream) => {
     setStreamToPlay(stream);
     setIsVideoOpen(true);
+  };
+
+  const currentIdx = activeEpisode ? episodes.findIndex(e => e.number === activeEpisode.number) : -1;
+  const nextEpisode = currentIdx >= 0 ? episodes[currentIdx + 1] : null;
+
+  const handleNext = () => {
+    if (!nextEpisode) return;
+    // Player unmount nahi hoga, taaki fullscreen bana rahe
+    autoPlayRef.current = isVideoOpen;
+    if (isVideoOpen) {
+      setStreams([]);
+      setLoadingStreams(true);
+    }
+    setActiveEpisode(nextEpisode);
+  };
+
+  const handleSeasonChange = (e) => {
+    setSelectedSeason(Number(e.target.value));
+    setActiveEpisode(null);
+    setIsVideoOpen(false);
   };
 
   const bgPath = activeEpisode?.still_path;
@@ -124,7 +170,7 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
 
               <div className="flex gap-2">
                 <button
-                  onClick={(e) => { e.stopPropagation(); handlePlay(stream); }}
+                  onClick={(e) => { e.stopPropagation(); setActiveStream(stream); handlePlay(stream); }}
                   className={`flex-1 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1 transition ${
                     isActive
                       ? 'bg-red-600 text-white shadow-[0_4px_16px_rgba(220,38,38,0.4)]'
@@ -157,7 +203,7 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
         return (
           <div
             key={ep.number}
-            onClick={() => { setActiveEpisode(ep); setMobileTab("streams"); }}
+            onClick={() => { setActiveEpisode(ep); setIsVideoOpen(false); setMobileTab("streams"); }}
             className={`flex items-center gap-3 p-2 rounded-xl cursor-pointer transition-all border backdrop-blur-md ${
               isSelected
                 ? 'border-red-500/60 bg-white/10 shadow-[0_0_18px_rgba(220,38,38,0.2)]'
@@ -193,22 +239,50 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
     <div className="relative w-full h-full flex flex-col items-center justify-center px-3 sm:px-6 md:px-8">
       {activeEpisode ? (
         <div className="w-full max-w-4xl text-center">
-          <div className="relative aspect-video rounded-xl sm:rounded-2xl overflow-hidden shadow-[0_20px_60px_rgba(0,0,0,0.7)] bg-black/40 border border-white/15 group">
-            {activeEpisode.still_path ? (
-              <img src={`${IMG}/original${activeEpisode.still_path}`} alt={activeEpisode.name} className="w-full h-full object-cover" />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center text-gray-500">No Image</div>
-            )}
+          {isVideoOpen && streamToPlay ? (
+            <PlayerModal
+              inline
+              episodeKey={`${selectedSeason}-${activeEpisode.number}`}
+              loading={loadingStreams}
+              streams={streams}
+              initialStream={streamToPlay}
+              title={`${seriesTitle} S${String(selectedSeason).padStart(2, '0')}E${String(activeEpisode.number).padStart(2, '0')}`}
+              movie={{ tmdb_id: tmdbId, media_type: "tv", title: seriesTitle }}
+              season={selectedSeason}
+              episode={activeEpisode.number}
+              onClose={() => setIsVideoOpen(false)}
+              onNext={nextEpisode ? handleNext : null}
+              nextLabel={nextEpisode ? `Next Ep ${nextEpisode.number}` : "Next Ep"}
+            />
+          ) : (
+            <div className="relative aspect-video rounded-xl sm:rounded-2xl overflow-hidden shadow-[0_20px_60px_rgba(0,0,0,0.7)] bg-black/40 border border-white/15 group">
+              {activeEpisode.still_path ? (
+                <img src={`${IMG}/original${activeEpisode.still_path}`} alt={activeEpisode.name} className="w-full h-full object-cover" />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-gray-500">No Image</div>
+              )}
 
-            <div
-              onClick={() => activeStream && handlePlay(activeStream)}
-              className="absolute inset-0 bg-black/40 backdrop-blur-[2px] flex items-center justify-center md:opacity-0 md:group-hover:opacity-100 transition cursor-pointer"
-            >
-              <div className="w-14 h-14 sm:w-16 sm:h-16 md:w-20 md:h-20 bg-red-600 rounded-full flex items-center justify-center shadow-[0_0_40px_rgba(220,38,38,0.7)] hover:scale-110 transition">
-                <Play size={26} className="sm:w-7 sm:h-7 md:w-8 md:h-8 ml-1 text-white" fill="white" />
+              <div
+                onClick={() => activeStream && handlePlay(activeStream)}
+                className="absolute inset-0 bg-black/40 backdrop-blur-[2px] flex items-center justify-center md:opacity-0 md:group-hover:opacity-100 transition cursor-pointer"
+              >
+                <div className="w-14 h-14 sm:w-16 sm:h-16 md:w-20 md:h-20 bg-red-600 rounded-full flex items-center justify-center shadow-[0_0_40px_rgba(220,38,38,0.7)] hover:scale-110 transition">
+                  <Play size={26} className="sm:w-7 sm:h-7 md:w-8 md:h-8 ml-1 text-white" fill="white" />
+                </div>
               </div>
             </div>
-          </div>
+          )}
+
+          {nextEpisode && !(isVideoOpen && streamToPlay) && (
+            <div className="flex justify-end mt-2 sm:mt-3">
+              <button
+                onClick={handleNext}
+                className="flex items-center gap-1.5 bg-red-600 hover:bg-red-500 text-white text-xs sm:text-sm font-bold px-3 sm:px-4 py-1.5 sm:py-2 rounded-full shadow-[0_4px_16px_rgba(220,38,38,0.4)] transition"
+              >
+                Next Ep {nextEpisode.number} <SkipForward size={14} fill="white" />
+              </button>
+            </div>
+          )}
 
           <div className={`${glass} rounded-xl sm:rounded-2xl px-3 sm:px-6 py-3 sm:py-5 mt-3 sm:mt-6 inline-block w-full`}>
             <h1 className="text-base sm:text-2xl md:text-3xl font-bold mb-1.5 sm:mb-2 drop-shadow-[0_2px_12px_rgba(0,0,0,0.7)] leading-tight">
@@ -247,88 +321,80 @@ export default function SeriesPlayer({ tmdbId, seriesTitle, seasons, initialSeas
       )}
 
       {/* MOBILE LAYOUT */}
-      <div className="relative z-10 flex flex-col w-full h-full md:hidden">
-        <div className="flex items-center justify-between p-3 border-b border-white/10 bg-black/40 backdrop-blur-xl">
-          <h2 className="text-sm font-bold truncate pr-2">{seriesTitle}</h2>
-          <button onClick={onClose} className="text-gray-300 hover:text-white bg-white/10 border border-white/10 hover:bg-red-600 hover:border-red-600 p-1.5 rounded-full transition shrink-0">
-            <X size={18} />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto py-3">{PreviewBlock}</div>
-
-        <div className="grid grid-cols-2 border-t border-white/10 bg-black/40 backdrop-blur-xl">
-          <button onClick={() => setMobileTab("episodes")} className={`py-2.5 text-xs font-bold transition ${mobileTab === "episodes" ? "text-red-400 border-b-2 border-red-500" : "text-gray-400"}`}>
-            Episodes ({episodes.length})
-          </button>
-          <button onClick={() => setMobileTab("streams")} className={`py-2.5 text-xs font-bold transition ${mobileTab === "streams" ? "text-red-400 border-b-2 border-red-500" : "text-gray-400"}`}>
-            Streams ({streams.length})
-          </button>
-        </div>
-
-        <div className="h-[42vh] bg-black/60 backdrop-blur-2xl border-t border-white/10 flex flex-col">
-          {mobileTab === "episodes" && (
-            <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between shrink-0">
-              <div className="relative">
-                <select
-                  value={selectedSeason}
-                  onChange={(e) => { setSelectedSeason(Number(e.target.value)); setActiveEpisode(null); }}
-                  className="appearance-none bg-transparent text-sm font-bold text-white pr-6 outline-none cursor-pointer"
-                >
-                  {seasons?.map(s => <option key={s.number} value={s.number} className="bg-[#1a1a1a] text-sm">Season {s.number}</option>)}
-                </select>
-                <ChevronDown size={14} className="absolute right-0 top-1/2 -translate-y-1/2 text-white pointer-events-none" />
-              </div>
-              <span className="text-[10px] font-bold text-gray-400 tracking-wider">{episodes.length} EPISODES</span>
-            </div>
-          )}
-
-          {mobileTab === "episodes" ? EpisodesList : StreamsList}
-        </div>
-      </div>
-
-      {/* DESKTOP LAYOUT */}
-      <div className="hidden md:flex w-full h-full">
-        <div className={`relative z-10 w-[260px] lg:w-[300px] ${glassPanel} border-r flex flex-col shrink-0`}>
-          <div className="p-4 lg:p-5 border-b border-white/10 flex items-center justify-between gap-2">
-            <h3 className="font-bold text-base lg:text-lg text-white truncate">Available Streams ({streams.length})</h3>
-            <button onClick={onClose} className="text-gray-300 hover:text-white bg-white/10 backdrop-blur-md border border-white/10 hover:bg-red-600 hover:border-red-600 p-1.5 rounded-full transition shrink-0">
+      {!isDesktop && (
+        <div className="relative z-10 flex flex-col w-full h-full">
+          <div className="flex items-center justify-between p-3 border-b border-white/10 bg-black/40 backdrop-blur-xl">
+            <h2 className="text-sm font-bold truncate pr-2">{seriesTitle}</h2>
+            <button onClick={onClose} className="text-gray-300 hover:text-white bg-white/10 border border-white/10 hover:bg-red-600 hover:border-red-600 p-1.5 rounded-full transition shrink-0">
               <X size={18} />
             </button>
           </div>
-          {StreamsList}
-        </div>
 
-        <div className="relative z-10 flex-1 flex flex-col min-w-0">{PreviewBlock}</div>
+          <div className="flex-1 overflow-y-auto py-3">{PreviewBlock}</div>
 
-        <div className={`relative z-10 w-[300px] lg:w-[340px] ${glassPanel} border-l flex flex-col shrink-0`}>
-          <div className="p-4 lg:p-5 border-b border-white/10 flex items-center justify-between gap-2">
-            <div className="relative min-w-0">
-              <select
-                value={selectedSeason}
-                onChange={(e) => { setSelectedSeason(Number(e.target.value)); setActiveEpisode(null); }}
-                className="appearance-none bg-transparent text-lg lg:text-xl font-bold text-white pr-7 outline-none cursor-pointer max-w-full"
-              >
-                {seasons?.map(s => <option key={s.number} value={s.number} className="bg-[#1a1a1a] text-sm">Season {s.number}</option>)}
-              </select>
-              <ChevronDown size={16} className="absolute right-0 top-1/2 -translate-y-1/2 text-white pointer-events-none" />
-            </div>
-            <span className="text-[10px] lg:text-xs font-bold text-gray-400 tracking-wider whitespace-nowrap">{episodes.length} EPS</span>
+          <div className="grid grid-cols-2 border-t border-white/10 bg-black/40 backdrop-blur-xl">
+            <button onClick={() => setMobileTab("episodes")} className={`py-2.5 text-xs font-bold transition ${mobileTab === "episodes" ? "text-red-400 border-b-2 border-red-500" : "text-gray-400"}`}>
+              Episodes ({episodes.length})
+            </button>
+            <button onClick={() => setMobileTab("streams")} className={`py-2.5 text-xs font-bold transition ${mobileTab === "streams" ? "text-red-400 border-b-2 border-red-500" : "text-gray-400"}`}>
+              Streams ({streams.length})
+            </button>
           </div>
-          {EpisodesList}
-        </div>
-      </div>
 
-      {isVideoOpen && streamToPlay && (
-        <PlayerModal
-          streams={streams}
-          initialStream={streamToPlay}
-          title={`${seriesTitle} S${String(selectedSeason).padStart(2, '0')}E${String(activeEpisode?.number).padStart(2, '0')}`}
-          movie={{ tmdb_id: tmdbId, media_type: "tv", title: seriesTitle }}
-          season={selectedSeason}
-          episode={activeEpisode?.number}
-          onClose={() => setIsVideoOpen(false)}
-        />
+          <div className="h-[42vh] bg-black/60 backdrop-blur-2xl border-t border-white/10 flex flex-col">
+            {mobileTab === "episodes" && (
+              <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between shrink-0">
+                <div className="relative">
+                  <select
+                    value={selectedSeason}
+                    onChange={handleSeasonChange}
+                    className="appearance-none bg-transparent text-sm font-bold text-white pr-6 outline-none cursor-pointer"
+                  >
+                    {seasons?.map(s => <option key={s.number} value={s.number} className="bg-[#1a1a1a] text-sm">Season {s.number}</option>)}
+                  </select>
+                  <ChevronDown size={14} className="absolute right-0 top-1/2 -translate-y-1/2 text-white pointer-events-none" />
+                </div>
+                <span className="text-[10px] font-bold text-gray-400 tracking-wider">{episodes.length} EPISODES</span>
+              </div>
+            )}
+
+            {mobileTab === "episodes" ? EpisodesList : StreamsList}
+          </div>
+        </div>
+      )}
+
+      {/* DESKTOP LAYOUT */}
+      {isDesktop && (
+        <div className="flex w-full h-full">
+          <div className={`relative z-10 w-[260px] lg:w-[300px] ${glassPanel} border-r flex flex-col shrink-0`}>
+            <div className="p-4 lg:p-5 border-b border-white/10 flex items-center justify-between gap-2">
+              <h3 className="font-bold text-base lg:text-lg text-white truncate">Available Streams ({streams.length})</h3>
+              <button onClick={onClose} className="text-gray-300 hover:text-white bg-white/10 backdrop-blur-md border border-white/10 hover:bg-red-600 hover:border-red-600 p-1.5 rounded-full transition shrink-0">
+                <X size={18} />
+              </button>
+            </div>
+            {StreamsList}
+          </div>
+
+          <div className="relative z-10 flex-1 flex flex-col min-w-0">{PreviewBlock}</div>
+
+          <div className={`relative z-10 w-[300px] lg:w-[340px] ${glassPanel} border-l flex flex-col shrink-0`}>
+            <div className="p-4 lg:p-5 border-b border-white/10 flex items-center justify-between gap-2">
+              <div className="relative min-w-0">
+                <select
+                  value={selectedSeason}
+                  onChange={handleSeasonChange}
+                  className="appearance-none bg-transparent text-lg lg:text-xl font-bold text-white pr-7 outline-none cursor-pointer max-w-full"
+                >
+                  {seasons?.map(s => <option key={s.number} value={s.number} className="bg-[#1a1a1a] text-sm">Season {s.number}</option>)}
+                </select>
+                <ChevronDown size={16} className="absolute right-0 top-1/2 -translate-y-1/2 text-white pointer-events-none" />
+              </div>
+              <span className="text-[10px] lg:text-xs font-bold text-gray-400 tracking-wider whitespace-nowrap">{episodes.length} EPS</span>
+            </div>
+            {EpisodesList}
+          </div>
+        </div>
       )}
     </div>
   );

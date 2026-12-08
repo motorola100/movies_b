@@ -21,14 +21,18 @@ const MAX_CACHE_ENTRIES = Number(process.env.MAX_CACHE_ENTRIES || 2000);
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const FFPROBE = process.env.FFPROBE_PATH || "ffprobe";
 
-// TorBox
-const TORBOX_KEY = process.env.TORBOX_API_KEY || "";
-const TORBOX_API = "https://api.torbox.app/v1/api";
 
 // CORS must be registered before API routes.
 const allowedOrigins = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
+  'http://localhost:5173',
+  'https://localhost:5173',
+  'http://10.57.155.58:5173',
+  'https://10.57.155.58:5173',
+
+  // iOS (Capacitor)
+  "capacitor://localhost",
+  "ionic://localhost",
+
   ...(process.env.FRONTEND_URL || "")
     .split(",")
     .map(origin => origin.trim())
@@ -448,150 +452,40 @@ async function validatePlaybackURL(value) {
   return u;
 }
 
-// ---------- TorBox cached check (sirf Hindi / Hindi dub) ----------
-
-function extractHash(stream) {
-  const direct = stream.infoHash || stream.behaviorHints?.infoHash;
-
-  if (direct && /^[a-f0-9]{40}$/i.test(direct)) {
-    return direct.toLowerCase();
-  }
-
-  const magnet = String(stream.url || "")
-    .match(/urn:btih:([a-f0-9]{40})/i);
-
-  if (magnet) return magnet[1].toLowerCase();
-
-  const text = `${stream.url || ""} ${stream.behaviorHints?.bingeGroup || ""}`;
-  const m = text.match(/(?:^|[^a-f0-9])([a-f0-9]{40})(?![a-f0-9])/i);
-
-  return m ? m[1].toLowerCase() : null;
-}
-
-const cachedMemo = new Map();
-
-async function getTorBoxCachedHashes(hashes) {
-  const cachedSet = new Set();
-
-  if (!TORBOX_KEY) {
-    console.warn("[TorBox] TORBOX_API_KEY missing in .env - cached check skipped");
-    return cachedSet;
-  }
-
-  const now = Date.now();
-  const toCheck = [];
-
-  for (const h of hashes) {
-    const m = cachedMemo.get(h);
-
-    if (m && m.exp > now) {
-      if (m.ok) cachedSet.add(h);
-    } else {
-      toCheck.push(h);
-    }
-  }
-
-  console.log(
-    `🔍 [TorBox] Checking ${toCheck.length} Hindi hashes (${hashes.length - toCheck.length} memo)...`
-  );
-
-  for (let i = 0; i < toCheck.length; i += 50) {
-    const chunk = toCheck.slice(i, i + 50);
-
-    try {
-      const r = await fetch(
-        `${TORBOX_API}/torrents/checkcached?format=list&list_files=false`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${TORBOX_KEY}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({ hashes: chunk }),
-          signal: AbortSignal.timeout(8000)
-        }
-      );
-
-      if (!r.ok) {
-        console.warn(`[TorBox] Check failed with status ${r.status}`);
-        continue;
-      }
-
-      const d = (await r.json()).data;
-      const found = new Set();
-
-      if (Array.isArray(d)) {
-        for (const it of d) {
-          const h = typeof it === "string"
-            ? it
-            : it?.hash || it?.infoHash;
-
-          if (h) found.add(h.toLowerCase());
-        }
-      } else if (d && typeof d === "object") {
-        for (const [h, v] of Object.entries(d)) {
-          if (v) found.add(h.toLowerCase());
-        }
-      }
-
-      for (const h of chunk) {
-        const ok = found.has(h);
-        cachedMemo.set(h, {
-          ok,
-          exp: now + 300000
-        });
-        if (ok) cachedSet.add(h);
-      }
-    } catch (e) {
-      console.warn("[TorBox] Cache check failed:", e.message);
-    }
-  }
-
-  console.log(`✅ [TorBox] Found ${cachedSet.size} cached Hindi torrents`);
-  return cachedSet;
-}
-
 async function buildResults(raw, title) {
   purgeTokens();
 
   const seen = new Set();
   const unique = [];
 
-  for (const s of raw) {
-    if (typeof s.url === "string" && !seen.has(s.url)) {
-      seen.add(s.url);
-      unique.push(s);
+  for (const stream of raw) {
+    if (
+      typeof stream.url === "string" &&
+      stream.url.trim() &&
+      !seen.has(stream.url)
+    ) {
+      seen.add(stream.url);
+      unique.push(stream);
     }
   }
 
-  // URL validation (SSRF check) happens in resolveFinal()/upstream()
-  // when the user presses play.
-  const enriched = unique.map(s => ({
-    stream: s,
-    meta: metadata(s),
-    hash: extractHash(s)
-  }));
+  const out = [];
 
-  const hindi = enriched.filter(e => e.meta.is_hindi);
-  const hindiHashes = [
-    ...new Set(hindi.filter(e => e.hash).map(e => e.hash))
-  ];
+  for (const stream of unique) {
+    const meta = metadata(stream);
 
-  if (hindi.length && !hindiHashes.length) {
-    console.warn(
-      `[TorBox] ${hindi.length} Hindi streams but 0 hashes found. Sample url: ${hindi[0].stream.url}`
-    );
-  }
+    // H.264/AVC aur HEVC/H.265 dono allow.
+    // Sirf AV1 skip (browser me mostly unsupported).
+    const codecs = meta.codec || [];
+    if (codecs.includes("AV1")) continue;
 
-  const cachedSet = hindiHashes.length
-    ? await getTorBoxCachedHashes(hindiHashes)
-    : new Set();
-
-  const out = enriched.map(({ stream, meta, hash }) => {
-    const isCached = !!(
-      meta.is_hindi &&
-      hash &&
-      cachedSet.has(hash)
+    // TorBox cached flag forward (addon alag-alag naam bhej sakta hai)
+    const cached = Boolean(
+      stream.behaviorHints?.cached ??
+      stream.cached ??
+      stream.is_cached ??
+      stream.is_torbox_cached ??
+      false
     );
 
     const token = crypto.randomBytes(24).toString("base64url");
@@ -603,28 +497,44 @@ async function buildResults(raw, title) {
       created: Date.now()
     });
 
-    return {
+    out.push({
       token,
       name: stream._addon || "Addon",
       ...meta,
-      is_torbox_cached: isCached,
-      cached: isCached
-    };
-  });
+      cached,
+    });
+  }
 
-  // Hindi cached -> Hindi -> remaining; smaller size first in each group.
-  const rank = x =>
-    x.is_hindi && x.cached ? 0 : x.is_hindi ? 1 : 2;
-
-  const sz = x =>
-    x.size_bytes > 0 ? x.size_bytes : Number.MAX_SAFE_INTEGER;
+  // Sort priority:
+  //   0 = cached + H.264
+  //   1 = H.264
+  //   2 = cached + HEVC
+  //   3 = HEVC
+  //   4 = baaki (unknown codec)
+  const rank = (s) => {
+    const h264 = s.codec?.includes("H.264");
+    const hevc = s.codec?.includes("HEVC");
+    if (h264 && s.cached) return 0;
+    if (h264) return 1;
+    if (hevc && s.cached) return 2;
+    if (hevc) return 3;
+    return 4;
+  };
+  const hindiRank = (s) => (s.is_hindi ? 0 : 1);
+  const size = (s) =>
+    s.size_bytes > 0 ? s.size_bytes : Number.MAX_SAFE_INTEGER;
 
   out.sort((a, b) =>
-    rank(a) - rank(b) || sz(a) - sz(b)
+    rank(a) - rank(b) ||
+    hindiRank(a) - hindiRank(b) ||
+    size(a) - size(b)
   );
 
   console.log(
-    `⚡ [ADDON] Hindi cached: ${out.filter(x => x.cached).length} | Hindi: ${out.filter(x => x.is_hindi).length} | all: ${out.length}`
+    `⚡ [ADDON] Cached+H264: ${out.filter(s => s.cached && s.codec?.includes("H.264")).length}` +
+    ` | H264: ${out.filter(s => s.codec?.includes("H.264")).length}` +
+    ` | HEVC: ${out.filter(s => s.codec?.includes("HEVC")).length}` +
+    ` | all: ${out.length}`
   );
 
   return out;
@@ -1051,7 +961,7 @@ async function proxy(req, res, download = false, srcUrl = null) {
 
       const ext =
         /matroska|x-matroska/i.test(type) ||
-        /\.mkv(?:$|[?#])/i.test(item.url)
+          /\.mkv(?:$|[?#])/i.test(item.url)
           ? ".mkv"
           : ".mp4";
 
@@ -1091,16 +1001,7 @@ async function proxy(req, res, download = false, srcUrl = null) {
   }
 }
 
-// Play: CDN par 302 redirect, SIRF jab final URL me secret (TorBox API key) na ho.
-// TorBox ke link me ?token=<API KEY> hota hai, to us case me server proxy karta hai.
-
-const hasSecret = (u) => {
-  const secrets = [TORBOX_KEY, TMDB_KEY].filter(Boolean);
-
-  return secrets.some(k =>
-    u.includes(k) || u.includes(encodeURIComponent(k))
-  );
-};
+// Play: resolve addon redirects and send the browser directly to the final CDN URL.
 
 app.all("/api/play/:token", async (req, res) => {
   if (!["GET", "HEAD"].includes(req.method)) {
@@ -1113,25 +1014,60 @@ app.all("/api/play/:token", async (req, res) => {
   try {
     const url = await getFinalUrl(req.params.token, item);
 
-    if (hasSecret(url)) {
-      return proxy(req, res, false, url);
-    }
-
+    // Direct CDN playback: browser fetches media from the add-on's final CDN.
+    // No proxy fallback: playback bytes must come directly from the CDN.
     res.setHeader("Cache-Control", "private, max-age=300");
+    res.setHeader("Referrer-Policy", "no-referrer");
     return res.redirect(302, url);
   } catch (e) {
-    console.warn("[play] resolve failed, proxy fallback:", e.message);
-
+    console.warn("[play] direct CDN resolution failed:", e.message);
     finalCache.map.delete(req.params.token);
-    return proxy(req, res, false);
+    return res.status(502).json({
+      error: "Direct CDN playback unavailable. Server proxy fallback is disabled."
+    });
   }
 });
 
-app.all("/api/download/:token", (req, res) =>
-  ["GET", "HEAD"].includes(req.method)
-    ? proxy(req, res, true)
-    : res.sendStatus(405)
-);
+// ---------------------------------------------------------------------
+// Naya endpoint: final CDN URL ek baar do, bytes VPS se nahi guzrenge.
+// ---------------------------------------------------------------------
+app.get("/api/resolve/:token", async (req, res) => {
+  const item = getToken(req, res);
+  if (!item) return;
+
+  try {
+    // ?fresh=1 -> cache hata kar naya URL nikaalo (expire hone par)
+    if (req.query.fresh) finalCache.map.delete(req.params.token);
+
+    const url = await getFinalUrl(req.params.token, item);
+    res.setHeader("Cache-Control", "private, max-age=120");
+    res.json({ url });
+  } catch (e) {
+    console.warn("[resolve] failed:", e.message);
+    finalCache.map.delete(req.params.token);
+    res.status(502).json({ error: "CDN URL resolve nahi hua" });
+  }
+});
+
+// ---------------------------------------------------------------------
+// Download: proxy hata do (proxy se poori file VPS ke bandwidth se jaati hai).
+// CDN khud Content-Disposition: attachment bhejta hai, to filename aa jayega.
+// ---------------------------------------------------------------------
+app.all("/api/download/:token", async (req, res) => {
+  if (!["GET", "HEAD"].includes(req.method)) return res.sendStatus(405);
+
+  const item = getToken(req, res);
+  if (!item) return;
+
+  try {
+    const url = await getFinalUrl(req.params.token, item);
+    res.setHeader("Referrer-Policy", "no-referrer");
+    return res.redirect(302, url);
+  } catch (e) {
+    finalCache.map.delete(req.params.token);
+    return res.status(502).json({ error: "Download link resolve nahi hua" });
+  }
+});
 
 // ==========================================
 // ffprobe + transcode (ffmpeg/ffprobe host par installed hone chahiye)
@@ -1280,112 +1216,21 @@ app.get("/api/probe/:token", async (req, res) => {
   }
 });
 
-// Transcode: final CDN url, reconnect flags, ultrafast re-encode
-// (seek ke baad jaldi start)
+app.all("/api/download/:token", (req, res) =>
+  ["GET", "HEAD"].includes(req.method)
+    ? proxy(req, res, true)     // true = download mode, Content-Disposition attach
+    : res.sendStatus(405)
+);
 
-app.get("/api/transcode/:token", async (req, res) => {
-  const item = getToken(req, res);
-  if (!item) return;
-
-  let srcUrl;
-
-  try {
-    srcUrl = await getFinalUrl(req.params.token, item);
-  } catch (e) {
-    return res.status(403).json({ error: e.message });
-  }
-
-  const audio = Math.max(
-    0,
-    Math.min(32, Number(req.query.audio) || 0)
-  );
-
-  const start = Math.max(
-    0,
-    Number(req.query.start) || 0
-  );
-
-  const reencode = req.query.v === "h264" || start > 0;
-
-  const args = [
-    "-nostdin",
-    "-hide_banner",
-    "-loglevel", "error",
-    "-protocol_whitelist", "http,https,tcp,tls,crypto",
-    "-user_agent", "PvrPlay/2.0",
-    "-reconnect", "1",
-    "-reconnect_streamed", "1",
-    "-reconnect_delay_max", "5",
-    "-probesize", "5M",
-    "-analyzeduration", "5M",
-    "-fflags", "+genpts"
-  ];
-
-  if (start > 0) {
-    args.push("-ss", start.toFixed(3));
-  }
-
-  args.push(
-    "-i", srcUrl,
-    "-map", "0:v:0",
-    "-map", `0:a:${audio}`
-  );
-
-  if (reencode) {
-    args.push(
-      "-c:v", "libx264",
-      "-preset", "ultrafast",
-      "-tune", "zerolatency",
-      "-crf", "25",
-      "-pix_fmt", "yuv420p",
-      "-vf", "scale='min(1920,iw)':-2",
-      "-force_key_frames", "expr:gte(t,n_forced*2)"
-    );
-  } else {
-    args.push("-c:v", "copy");
-  }
-
-  args.push(
-    "-c:a", "aac",
-    "-b:a", "192k",
-    "-ac", "2",
-    "-af", "aresample=async=1:first_pts=0",
-    "-sn",
-    "-dn",
-    "-avoid_negative_ts", "make_zero",
-    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-    "-f", "mp4",
-    "pipe:1"
-  );
-
-  const p = spawn(FFMPEG, args, {
-    stdio: ["ignore", "pipe", "ignore"]
-  });
-
-  res.setHeader("Content-Type", "video/mp4");
-  res.setHeader("Cache-Control", "no-store");
-
-  p.stdout.pipe(res);
-
-  const stop = () => {
-    if (p.exitCode === null) {
-      p.kill("SIGKILL");
-    }
-  };
-
-  req.on("close", stop);
-  res.on("close", stop);
-
-  p.on("error", () => {
-    if (!res.headersSent) {
-      res.status(503).end("FFmpeg unavailable");
-    }
+app.get("/api/transcode/:token", (req, res) => {
+  return res.status(410).json({
+    error: "Server-side transcoding is disabled. Playback is handled by Movi Player in the browser."
   });
 });
 
 setInterval(purgeTokens, 60000).unref();
 
-app.listen(PORT, "0.0.0.0", () => {
+app.listen(5000, "0.0.0.0", () => {
   console.log(`vegafilms API listening on :${PORT}`);
   console.log(
     `Addons: ${ADDONS.map(a => a.name).join(", ") || "none configured"}`

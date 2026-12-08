@@ -378,9 +378,10 @@ function AppContent() {
             path="/watch/:type/:id/:season/:episode"
             element={<WatchPage />}
           />
+          <Route path="/watch/:id" element={<WatchPage />} />
 
 
-          {/* BROWSE MOVIES */}
+          
 
           <Route
             path="/movies"
